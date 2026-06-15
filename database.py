@@ -179,6 +179,74 @@ async def init_db():
             )
         """)
 
+        # ========== YANGI FUNKSIYALAR UCHUN JADVALLAR ==========
+
+        # Kunlik tavsiyalar
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS daily_recommendations (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                recommended_user_id BIGINT NOT NULL,
+                recommendation_date DATE DEFAULT CURRENT_DATE,
+                viewed BOOLEAN DEFAULT FALSE,
+                liked BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT NOW(),
+                UNIQUE(user_id, recommended_user_id, recommendation_date)
+            )
+        """)
+
+        # Profil ko'rishlar tarixi (Kim meni ko'rdi)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS profile_views (
+                id BIGSERIAL PRIMARY KEY,
+                viewer_id BIGINT NOT NULL,
+                viewed_user_id BIGINT NOT NULL,
+                viewed_at TIMESTAMP DEFAULT NOW()
+            )
+        """)
+
+        # Profil ko'rishlar tarixi indeksi
+        await conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_profile_views_viewed_user 
+            ON profile_views(viewed_user_id, viewed_at DESC)
+        """)
+
+        # Burj moslik hisoblash natijalarini saqlash (kesh)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS zodiac_compatibility_cache (
+                id BIGSERIAL PRIMARY KEY,
+                user1_id BIGINT NOT NULL,
+                user2_id BIGINT NOT NULL,
+                compatibility_score INTEGER NOT NULL,
+                calculated_at TIMESTAMP DEFAULT NOW(),
+                UNIQUE(user1_id, user2_id)
+            )
+        """)
+
+        # Streak badge'lar
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS streak_badges (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                badge_type TEXT NOT NULL,
+                badge_level INTEGER DEFAULT 1,
+                earned_at TIMESTAMP DEFAULT NOW(),
+                UNIQUE(user_id, badge_type)
+            )
+        """)
+
+        # Boost tarixi
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS boost_history (
+                id BIGSERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                boost_type TEXT DEFAULT 'free',
+                boost_duration INTEGER DEFAULT 30,
+                activated_at TIMESTAMP DEFAULT NOW(),
+                expires_at TIMESTAMP NOT NULL
+            )
+        """)
+
     finally:
         await conn.close()
 
@@ -1116,5 +1184,393 @@ async def record_group_join(telegram_id, invited_by=None):
         """, telegram_id, invited_by)
     except Exception:
         pass
+    finally:
+        await conn.close()
+
+
+
+# ========== YANGI FUNKSIYALAR ==========
+
+# Kunlik tavsiyalar
+async def generate_daily_recommendations(user_id, count=5):
+    """Foydalanuvchi uchun kunlik tavsiyalarni generatsiya qilish."""
+    conn = await get_db()
+    try:
+        today = date.today()
+        user = await get_user(user_id)
+        if not user:
+            return []
+        
+        # Bugungi tavsiyalar mavjudmi tekshirish
+        existing = await conn.fetch(
+            "SELECT recommended_user_id FROM daily_recommendations WHERE user_id = $1 AND recommendation_date = $2",
+            user_id, today
+        )
+        
+        if len(existing) >= count:
+            # Allaqachon mavjud tavsiyalarni qaytarish
+            rec_ids = [row['recommended_user_id'] for row in existing]
+            users = []
+            for rec_id in rec_ids[:count]:
+                rec_user = await get_user(rec_id)
+                if rec_user:
+                    users.append(rec_user)
+            return users
+        
+        # Yangi tavsiyalar generatsiya qilish
+        # Burj mosligiga qarab, umumiy qiziqishlarga qarab
+        opposite_gender = 'ayol' if user.get('gender') == 'erkak' else 'erkak'
+        
+        # Blok qilinganlarni exclude qilish
+        blocked_ids = await conn.fetch(
+            "SELECT blocked FROM blocks WHERE blocker = $1 UNION SELECT blocker FROM blocks WHERE blocked = $1",
+            user_id
+        )
+        excluded = [r["blocked"] for r in blocked_ids] + [user_id]
+        
+        # Allaqachon tavsiya qilinganlarni exclude qilish
+        already_rec = [row['recommended_user_id'] for row in existing]
+        excluded.extend(already_rec)
+        
+        query = """
+            SELECT telegram_id, username, full_name, gender, age, city, about, interests, zodiac, goals, photo_file_id, photo_base64
+            FROM users
+            WHERE telegram_id != ALL($1::bigint[])
+            AND is_active = TRUE
+            AND gender = $2
+            ORDER BY random()
+            LIMIT $3
+        """
+        
+        rows = await conn.fetch(query, excluded, opposite_gender, count)
+        
+        # Tavsiyalarni saqlash
+        for row in rows:
+            await conn.execute(
+                """INSERT INTO daily_recommendations (user_id, recommended_user_id, recommendation_date)
+                   VALUES ($1, $2, $3) ON CONFLICT DO NOTHING""",
+                user_id, row['telegram_id'], today
+            )
+        
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+async def mark_recommendation_viewed(user_id, recommended_user_id):
+    """Tavsiyani ko'rilgan deb belgilash."""
+    conn = await get_db()
+    try:
+        await conn.execute(
+            """UPDATE daily_recommendations SET viewed = TRUE 
+               WHERE user_id = $1 AND recommended_user_id = $2""",
+            user_id, recommended_user_id
+        )
+    finally:
+        await conn.close()
+
+
+async def mark_recommendation_liked(user_id, recommended_user_id):
+    """Tavsiyaga like bosilganini belgilash."""
+    conn = await get_db()
+    try:
+        await conn.execute(
+            """UPDATE daily_recommendations SET liked = TRUE 
+               WHERE user_id = $1 AND recommended_user_id = $2""",
+            user_id, recommended_user_id
+        )
+    finally:
+        await conn.close()
+
+
+# Profil ko'rishlar
+async def record_profile_view(viewer_id, viewed_user_id):
+    """Profil ko'rilganini yozib qo'yish."""
+    if viewer_id == viewed_user_id:
+        return
+    conn = await get_db()
+    try:
+        await conn.execute(
+            "INSERT INTO profile_views (viewer_id, viewed_user_id) VALUES ($1, $2)",
+            viewer_id, viewed_user_id
+        )
+    finally:
+        await conn.close()
+
+
+async def get_profile_viewers(user_id, limit=20):
+    """Kim meni ko'rdi - oxirgi ko'rganlar ro'yxati."""
+    conn = await get_db()
+    try:
+        rows = await conn.fetch(
+            """SELECT DISTINCT ON (pv.viewer_id) 
+                   u.telegram_id, u.full_name, u.age, u.city, u.photo_file_id, u.photo_base64,
+                   pv.viewed_at
+               FROM profile_views pv
+               JOIN users u ON u.telegram_id = pv.viewer_id
+               WHERE pv.viewed_user_id = $1 AND u.is_active = TRUE
+               ORDER BY pv.viewer_id, pv.viewed_at DESC
+               LIMIT $2""",
+            user_id, limit
+        )
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+# Burj moslik hisoblash
+async def calculate_zodiac_compatibility(user1_zodiac, user2_zodiac):
+    """Ikki burj orasida moslik foizini hisoblash."""
+    from bot import ZODIAC_COMPATIBILITY, get_zodiac_key
+    
+    key1 = get_zodiac_key(user1_zodiac)
+    key2 = get_zodiac_key(user2_zodiac)
+    
+    if not key1 or not key2:
+        return 50  # Default
+    
+    if key1 == key2:
+        return 85  # Bir xil burj
+    
+    compat = ZODIAC_COMPATIBILITY.get(key1, {})
+    mos = compat.get('mos', [])
+    qiyin = compat.get('qiyin', [])
+    
+    if key2 in mos:
+        return 90  # Juda mos
+    elif key2 in qiyin:
+        return 40  # Qiyin
+    else:
+        return 65  # O'rtacha
+
+
+async def get_zodiac_compatibility_score(user1_id, user2_id):
+    """Ikki foydalanuvchi orasida burj mosligini olish yoki hisoblash."""
+    conn = await get_db()
+    try:
+        # Keshdan olish
+        u1, u2 = min(user1_id, user2_id), max(user1_id, user2_id)
+        cached = await conn.fetchrow(
+            "SELECT compatibility_score FROM zodiac_compatibility_cache WHERE user1_id = $1 AND user2_id = $2",
+            u1, u2
+        )
+        
+        if cached:
+            return cached['compatibility_score']
+        
+        # Hisoblash
+        user1 = await get_user(user1_id)
+        user2 = await get_user(user2_id)
+        
+        if not user1 or not user2:
+            return 50
+        
+        score = await calculate_zodiac_compatibility(user1.get('zodiac'), user2.get('zodiac'))
+        
+        # Keshga saqlash
+        await conn.execute(
+            """INSERT INTO zodiac_compatibility_cache (user1_id, user2_id, compatibility_score)
+               VALUES ($1, $2, $3) ON CONFLICT (user1_id, user2_id) DO UPDATE 
+               SET compatibility_score = EXCLUDED.compatibility_score, calculated_at = NOW()""",
+            u1, u2, score
+        )
+        
+        return score
+    finally:
+        await conn.close()
+
+
+# Streak badge'lar
+async def check_and_award_streak_badges(user_id, streak):
+    """Streak badge'larni tekshirish va berish."""
+    conn = await get_db()
+    try:
+        badges = []
+        
+        # 3 kunlik streak
+        if streak >= 3:
+            await conn.execute(
+                """INSERT INTO streak_badges (user_id, badge_type, badge_level)
+                   VALUES ($1, 'fire_streak', 3)
+                   ON CONFLICT (user_id, badge_type) 
+                   DO UPDATE SET badge_level = GREATEST(streak_badges.badge_level, 3), earned_at = NOW()""",
+                user_id
+            )
+            badges.append({'type': 'fire_streak', 'level': 3, 'emoji': '🔥'})
+        
+        # 7 kunlik streak
+        if streak >= 7:
+            await conn.execute(
+                """INSERT INTO streak_badges (user_id, badge_type, badge_level)
+                   VALUES ($1, 'fire_streak', 7)
+                   ON CONFLICT (user_id, badge_type) 
+                   DO UPDATE SET badge_level = GREATEST(streak_badges.badge_level, 7), earned_at = NOW()""",
+                user_id
+            )
+            badges.append({'type': 'fire_streak', 'level': 7, 'emoji': '🔥🔥'})
+        
+        # 30 kunlik streak
+        if streak >= 30:
+            await conn.execute(
+                """INSERT INTO streak_badges (user_id, badge_type, badge_level)
+                   VALUES ($1, 'fire_streak', 30)
+                   ON CONFLICT (user_id, badge_type) 
+                   DO UPDATE SET badge_level = GREATEST(streak_badges.badge_level, 30), earned_at = NOW()""",
+                user_id
+            )
+            badges.append({'type': 'fire_streak', 'level': 30, 'emoji': '🔥🔥🔥'})
+        
+        return badges
+    finally:
+        await conn.close()
+
+
+async def get_user_badges(user_id):
+    """Foydalanuvchining barcha badge'larini olish."""
+    conn = await get_db()
+    try:
+        rows = await conn.fetch(
+            "SELECT badge_type, badge_level, earned_at FROM streak_badges WHERE user_id = $1 ORDER BY earned_at DESC",
+            user_id
+        )
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+# Profil Boost
+async def activate_boost(user_id, boost_type='free', duration_minutes=30):
+    """Profil boost ni aktivlashtirish."""
+    conn = await get_db()
+    try:
+        now = datetime.now()
+        expires = now + timedelta(minutes=duration_minutes)
+        
+        # Boost tarixiga yozish
+        await conn.execute(
+            """INSERT INTO boost_history (user_id, boost_type, boost_duration, activated_at, expires_at)
+               VALUES ($1, $2, $3, $4, $5)""",
+            user_id, boost_type, duration_minutes, now, expires
+        )
+        
+        # Foydalanuvchi boost_until ni yangilash
+        await conn.execute(
+            "UPDATE users SET boost_until = $1 WHERE telegram_id = $2",
+            expires, user_id
+        )
+        
+        return {'success': True, 'expires_at': expires.isoformat()}
+    finally:
+        await conn.close()
+
+
+async def is_boosted(user_id):
+    """Foydalanuvchi hozir boost holatidami tekshirish."""
+    conn = await get_db()
+    try:
+        row = await conn.fetchrow(
+            "SELECT boost_until FROM users WHERE telegram_id = $1",
+            user_id
+        )
+        if row and row['boost_until']:
+            return row['boost_until'] > datetime.now()
+        return False
+    finally:
+        await conn.close()
+
+
+async def get_boost_status(user_id):
+    """Boost statusini olish."""
+    conn = await get_db()
+    try:
+        row = await conn.fetchrow(
+            "SELECT boost_until FROM users WHERE telegram_id = $1",
+            user_id
+        )
+        
+        if row and row['boost_until']:
+            is_active = row['boost_until'] > datetime.now()
+            return {
+                'is_boosted': is_active,
+                'boost_until': row['boost_until'].isoformat() if is_active else None
+            }
+        
+        return {'is_boosted': False, 'boost_until': None}
+    finally:
+        await conn.close()
+
+
+# Guruhga qo'shish (referral)
+async def record_group_join(telegram_id, invited_by=None):
+    """Guruhga a'zo bo'lganini qayd etish."""
+    conn = await get_db()
+    try:
+        await conn.execute(
+            """INSERT INTO group_members (telegram_id, invited_by, joined_at)
+               VALUES ($1, $2, NOW())
+               ON CONFLICT (telegram_id) DO NOTHING""",
+            telegram_id, invited_by
+        )
+    finally:
+        await conn.close()
+
+
+async def record_group_invite(inviter_id, invited_id):
+    """Guruhga odam qo'shganini qayd etish va mukofot berish."""
+    conn = await get_db()
+    try:
+        # Avval bu odam qo'shilganini tekshirish
+        existing = await conn.fetchrow(
+            "SELECT id FROM group_invites WHERE inviter_id = $1 AND invited_id = $2",
+            inviter_id, invited_id
+        )
+        
+        if existing:
+            return False, "Bu odam allaqachon qo'shilgan."
+        
+        # O'zini o'zi qo'shmaslikni tekshirish
+        if inviter_id == invited_id:
+            return False, "O'zingizni qo'sha olmaysiz."
+        
+        # Qo'shilishni saqlash
+        await conn.execute(
+            """INSERT INTO group_invites (inviter_id, invited_id, invited_at)
+               VALUES ($1, $2, NOW())""",
+            inviter_id, invited_id
+        )
+        
+        # Referral count ni oshirish
+        await conn.execute("""
+            INSERT INTO referral_rewards (telegram_id, referral_count, updated_at)
+            VALUES ($1, 1, NOW())
+            ON CONFLICT (telegram_id) DO UPDATE SET
+                referral_count = referral_rewards.referral_count + 1,
+                updated_at = NOW()
+        """, inviter_id)
+        
+        # Count olish va mukofot berish
+        row = await conn.fetchrow(
+            "SELECT referral_count FROM referral_rewards WHERE telegram_id = $1",
+            inviter_id
+        )
+        count = row['referral_count'] if row else 0
+        
+        # 5 ta = 1 hafta, 10 ta = 1 oy
+        if count == 5:
+            until = datetime.now() + timedelta(days=7)
+            await conn.execute(
+                "UPDATE referral_rewards SET unlimited_until = $1 WHERE telegram_id = $2",
+                until, inviter_id
+            )
+            return True, f"🎉 Tabriklaymiz! {count} ta odam guruhga qo'shdingiz. 1 hafta limitsiz foydalanish!"
+        elif count == 10:
+            until = datetime.now() + timedelta(days=30)
+            await conn.execute(
+                "UPDATE referral_rewards SET unlimited_until = $1 WHERE telegram_id = $2",
+                until, inviter_id
+            )
+            return True, f"🎉 Ajoyib! {count} ta odam guruhga qo'shdingiz. 1 oy limitsiz foydalanish!"
+        
+        return True, f"✅ Guruhga {count} ta odam qo'shildi. 5 ta: 1 hafta, 10 ta: 1 oy limitsiz."
     finally:
         await conn.close()

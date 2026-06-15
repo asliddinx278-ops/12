@@ -411,6 +411,18 @@ async def start_handler(message: types.Message):
     args = message.text.split()
     telegram_id = message.from_user.id
 
+    # Daily streak yangilash
+    await db.touch_user_activity(telegram_id)
+    activity_stats = await db.get_user_activity_stats(telegram_id)
+    streak = activity_stats.get('daily_streak', 0)
+    
+    # Badge'larni tekshirish va berish
+    badges = await db.check_and_award_streak_badges(telegram_id, streak)
+    badge_text = ""
+    if badges:
+        for badge in badges:
+            badge_text += f"\n{badge['emoji']} {badge['level']} kunlik streak badge olindingiz!"
+
     # Referral tekshirish (bot orqali referral - endi faqat guruhga qo'shish uchun)
     if len(args) > 1 and args[1].startswith("ref_"):
         try:
@@ -429,7 +441,10 @@ async def start_handler(message: types.Message):
     builder.row(InlineKeyboardButton(text="🌐 Web App", web_app=WebAppInfo(url=f"{WEBAPP_URL}/index.html")))
     builder.row(InlineKeyboardButton(text="👤 Mening anketam", callback_data="show_profile"))
     builder.row(InlineKeyboardButton(text="🔎 Qidirish", callback_data="start_search"))
+    builder.row(InlineKeyboardButton(text="⭐ Bugun uchun tavsiyalar", callback_data="daily_recommendations"))
     builder.row(InlineKeyboardButton(text="👥 Guruhga qo'shilish", url=GROUP_INVITE_LINK if GROUP_INVITE_LINK else f"https://t.me/{(await bot.me()).username}"))
+
+    streak_text = f"\n🔥 Sizning streakingiz: {streak} kun" if streak > 0 else ""
 
     await message.answer(
         f"👋 Assalomu alaykum, {message.from_user.first_name}!\n\n"
@@ -441,7 +456,8 @@ async def start_handler(message: types.Message):
         "• Super Like: 10 ta\n\n"
         "🎁 *Limitni oshirish:*\n"
         "Guruhga 5 ta odam qo'shsangiz → 1 hafta limitsiz\n"
-        "Guruhga 10 ta odam qo'shsangiz → 1 oy limitsiz\n\n"
+        "Guruhga 10 ta odam qo'shsangiz → 1 oy limitsiz"
+        f"{streak_text}{badge_text}\n\n"
         "👇 Quyidagi tugma orqali guruhga qo'shiling va do'stlaringizni taklif qiling!",
         parse_mode="Markdown",
         reply_markup=builder.as_markup()
@@ -1616,3 +1632,353 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+
+# ========== YANGI CALLBACK HANDLERLAR ==========
+
+@dp.callback_query(F.data == "daily_recommendations")
+async def daily_recommendations_callback(callback: types.CallbackQuery):
+    """Kundalik tavsiyalar ko'rsatish."""
+    await callback.answer()
+    
+    # Daily streak yangilash
+    await db.touch_user_activity(callback.from_user.id)
+    
+    # Kundalik tavsiyalarni generatsiya qilish
+    recommendations = await db.generate_daily_recommendations(callback.from_user.id, count=5)
+    
+    if not recommendations:
+        await callback.message.answer(
+            "😔 Bugun uchun tavsiyalar topilmadi.\n\n"
+            "Iltimos, keyinroq qayta urinib ko'ring."
+        )
+        return
+    
+    # Birinchi tavsiyani ko'rsatish
+    user = recommendations[0]
+    
+    # Profil ko'rilganini yozib qo'yish
+    await db.record_profile_view(callback.from_user.id, user['telegram_id'])
+    await db.mark_recommendation_viewed(callback.from_user.id, user['telegram_id'])
+    
+    # Burj mosligini hisoblash
+    compat_score = await db.get_zodiac_compatibility_score(callback.from_user.id, user['telegram_id'])
+    
+    text = format_user_card(user)
+    text += f"\n\n⭐ *Burj mosligi:* {compat_score}%"
+    text += f"\n\n💡 *Bugun uchun tavsiya #{1}/{len(recommendations)}*"
+    text += "\n\nHar kuni sizga maxsus tanlangan profillar!"
+    
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="❤️ Like", callback_data=f"rec_like:{user['telegram_id']}"),
+        InlineKeyboardButton(text="⭐ Super Like", callback_data=f"rec_super_like:{user['telegram_id']}")
+    )
+    builder.row(
+        InlineKeyboardButton(text="➡️ Keyingisi", callback_data="rec_next:1"),
+        InlineKeyboardButton(text="💬 Xabar", callback_data=f"rec_message:{user['telegram_id']}")
+    )
+    builder.row(InlineKeyboardButton(text="⬅ Asosiy menyu", callback_data="show_main_menu"))
+    
+    photo = get_photo_input(user)
+    if photo:
+        try:
+            await callback.message.answer_photo(
+                photo=photo,
+                caption=text,
+                parse_mode='Markdown',
+                reply_markup=builder.as_markup()
+            )
+        except Exception as e:
+            logger.error(f"Photo send error: {e}")
+            await callback.message.answer(text, parse_mode='Markdown', reply_markup=builder.as_markup())
+    else:
+        await callback.message.answer(text, parse_mode='Markdown', reply_markup=builder.as_markup())
+    
+    # Tavsiyalarni session ga saqlash
+    search_sessions[callback.from_user.id] = {'users': recommendations, 'index': 0, 'type': 'recommendations'}
+
+
+@dp.callback_query(F.data.startswith("rec_like:"))
+async def rec_like_callback(callback: types.CallbackQuery):
+    """Tavsiya qilingan profilga like bosish."""
+    to_user = int(callback.data.split(':', 1)[1])
+    
+    can_like = await db.check_and_increment_limit(callback.from_user.id, 'likes')
+    if not can_like:
+        await callback.answer('❌ Kunlik like limitingiz tugadi!', show_alert=True)
+        return
+    
+    # Like ni belgilash
+    await db.mark_recommendation_liked(callback.from_user.id, to_user)
+    
+    is_match = await db.add_like(callback.from_user.id, to_user)
+    to_user_data = await db.get_user(to_user)
+    my_data = await db.get_user(callback.from_user.id)
+    
+    if is_match and to_user_data and my_data:
+        try:
+            await bot.send_message(
+                to_user, 
+                f"🎉 Match! {my_data['full_name']} ham sizni yoqtirdi!\n\nEndi muloqot boshlashingiz mumkin."
+            )
+            await callback.message.answer(
+                f"🎉 Match! {to_user_data['full_name']} ham sizni yoqtirdi!\n\nEndi muloqot boshlashingiz mumkin."
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            await bot.send_message(
+                to_user, 
+                f"💌 {my_data['full_name']} sizni like qildi!\n\nWeb App'dagi Chat bo'limini tekshiring."
+            )
+        except Exception:
+            pass
+        await callback.answer('💙 Like yuborildi!', show_alert=False)
+    
+    # Keyingi tavsiyaga o'tish
+    session = search_sessions.get(callback.from_user.id)
+    if session and session.get('type') == 'recommendations':
+        index = session.get('index', 0) + 1
+        session['index'] = index
+        search_sessions[callback.from_user.id] = session
+        
+        users = session.get('users', [])
+        if index < len(users):
+            await show_recommendation(callback.message, callback.from_user.id, index)
+
+
+@dp.callback_query(F.data.startswith("rec_next:"))
+async def rec_next_callback(callback: types.CallbackQuery):
+    """Keyingi tavsiyaga o'tish."""
+    current_index = int(callback.data.split(':', 1)[1])
+    next_index = current_index + 1
+    
+    session = search_sessions.get(callback.from_user.id)
+    if not session or session.get('type') != 'recommendations':
+        await callback.answer('Tavsiyalar topilmadi.')
+        return
+    
+    users = session.get('users', [])
+    if next_index >= len(users):
+        await callback.answer('✅ Barcha tavsiyalar ko\'rib chiqildi!')
+        await callback.message.answer(
+            "✅ Bugungi tavsiyalar tugadi!\n\n"
+            "Ertaga yana yangi tavsiyalar tayyorlanadi. 🌟"
+        )
+        search_sessions.pop(callback.from_user.id, None)
+        return
+    
+    session['index'] = next_index
+    search_sessions[callback.from_user.id] = session
+    
+    await show_recommendation(callback.message, callback.from_user.id, next_index)
+
+
+async def show_recommendation(message, user_id, index):
+    """Tavsiya ko'rsatish helper funksiyasi."""
+    session = search_sessions.get(user_id)
+    if not session or session.get('type') != 'recommendations':
+        return
+    
+    users = session.get('users', [])
+    if index >= len(users):
+        return
+    
+    user = users[index]
+    
+    # Profil ko'rilganini yozib qo'yish
+    await db.record_profile_view(user_id, user['telegram_id'])
+    await db.mark_recommendation_viewed(user_id, user['telegram_id'])
+    
+    # Burj mosligini hisoblash
+    compat_score = await db.get_zodiac_compatibility_score(user_id, user['telegram_id'])
+    
+    text = format_user_card(user)
+    text += f"\n\n⭐ *Burj mosligi:* {compat_score}%"
+    text += f"\n\n💡 *Bugun uchun tavsiya #{index + 1}/{len(users)}*"
+    text += "\n\nHar kuni sizga maxsus tanlangan profillar!"
+    
+    builder = InlineKeyboardBuilder()
+    builder.row(
+        InlineKeyboardButton(text="❤️ Like", callback_data=f"rec_like:{user['telegram_id']}"),
+        InlineKeyboardButton(text="⭐ Super Like", callback_data=f"rec_super_like:{user['telegram_id']}")
+    )
+    
+    if index < len(users) - 1:
+        builder.row(
+            InlineKeyboardButton(text="➡️ Keyingisi", callback_data=f"rec_next:{index}"),
+            InlineKeyboardButton(text="💬 Xabar", callback_data=f"rec_message:{user['telegram_id']}")
+        )
+    else:
+        builder.row(
+            InlineKeyboardButton(text="💬 Xabar", callback_data=f"rec_message:{user['telegram_id']}")
+        )
+    
+    builder.row(InlineKeyboardButton(text="⬅ Asosiy menyu", callback_data="show_main_menu"))
+    
+    photo = get_photo_input(user)
+    if photo:
+        try:
+            await message.answer_photo(
+                photo=photo,
+                caption=text,
+                parse_mode='Markdown',
+                reply_markup=builder.as_markup()
+            )
+        except Exception as e:
+            logger.error(f"Photo send error: {e}")
+            await message.answer(text, parse_mode='Markdown', reply_markup=builder.as_markup())
+    else:
+        await message.answer(text, parse_mode='Markdown', reply_markup=builder.as_markup())
+
+
+# Ice Breaker savol yuborish
+ICE_BREAKER_QUESTIONS = [
+    "Eng yaxshi ko'rgan filming qaysi?",
+    "Qaysi musiqa janriga qiziqasiz?",
+    "Dam olish kunlaringizni qanday o'tkazasiz?",
+    "Eng sevimli taomingiz nima?",
+    "Qaysi kitobni o'qishni tavsiya qilgan bo'lardingiz?",
+    "Sayohat qilishni yoqtirasizmi? Qayerga borgan bo'lardingiz?",
+    "Sport bilan shug'ullanasizmi?",
+    "Eng qiziqarli hobbyingiz nima?",
+]
+
+
+@dp.callback_query(F.data.startswith("rec_message:"))
+async def rec_message_callback(callback: types.CallbackQuery):
+    """Tavsiya qilingan profilga xabar yuborish (ice breaker bilan)."""
+    to_user = int(callback.data.split(':', 1)[1])
+    
+    can_write = await db.can_write(callback.from_user.id, to_user)
+    if not can_write:
+        # Birinchi like yuborish kerak
+        await callback.answer('❌ Avval like yoki super like yuborish kerak.', show_alert=True)
+        return
+    
+    # Ice breaker savol tanlash
+    import random
+    ice_breaker = random.choice(ICE_BREAKER_QUESTIONS)
+    
+    # Keyboard yaratish
+    builder = InlineKeyboardBuilder()
+    builder.row(InlineKeyboardButton(text=f"📝 {ice_breaker}", callback_data=f"send_ice_breaker:{to_user}:0"))
+    builder.row(InlineKeyboardButton(text="✍️ O'zimning xabarim", callback_data=f"custom_message:{to_user}"))
+    builder.row(InlineKeyboardButton(text="❌ Bekor qilish", callback_data="show_main_menu"))
+    
+    await callback.message.answer(
+        "💬 *Ice Breaker savol*\n\n"
+        "Birinchi xabar yozish qiyin bo'lishi mumkin.\n"
+        "Tayyor savol bilan boshlang yoki o'z xabaringizni yozing:",
+        parse_mode="Markdown",
+        reply_markup=builder.as_markup()
+    )
+
+
+@dp.callback_query(F.data.startswith("send_ice_breaker:"))
+async def send_ice_breaker_callback(callback: types.CallbackQuery):
+    """Ice breaker savolni yuborish."""
+    parts = callback.data.split(':', 2)
+    to_user = int(parts[1])
+    question_idx = int(parts[2]) if len(parts) > 2 else 0
+    
+    can_msg = await db.check_and_increment_limit(callback.from_user.id, 'messages')
+    if not can_msg:
+        await callback.answer('❌ Kunlik xabar yuborish limitingiz tugadi!', show_alert=True)
+        return
+    
+    ice_breaker = ICE_BREAKER_QUESTIONS[question_idx % len(ICE_BREAKER_QUESTIONS)]
+    
+    # Match ID topish
+    match_id = await db.get_match_id(callback.from_user.id, to_user)
+    if not match_id:
+        await callback.answer('❌ Match topilmadi. Avval like yuboring.', show_alert=True)
+        return
+    
+    # Xabar yuborish (stub - to'liq chat funksiyasi kerak)
+    to_user_data = await db.get_user(to_user)
+    my_data = await db.get_user(callback.from_user.id)
+    
+    if to_user_data and my_data:
+        try:
+            await bot.send_message(
+                to_user,
+                f"💬 *{my_data['full_name']}* sizga savol berdi:\n\n"
+                f"❓ _{ice_breaker}_",
+                parse_mode="Markdown"
+            )
+            await callback.answer('✅ Ice breaker savol yuborildi!', show_alert=False)
+            await callback.message.answer(
+                f"✅ Savol yuborildi:\n\n"
+                f"❓ _{ice_breaker}_\n\n"
+                f"Javob kutilmoqda...",
+                parse_mode="Markdown"
+            )
+        except Exception as e:
+            logger.error(f"Ice breaker send error: {e}")
+            await callback.answer('❌ Xabar yuborishda xatolik yuz berdi.', show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("custom_message:"))
+async def custom_message_callback(callback: types.CallbackQuery):
+    """O'z xabarini yozish uchun."""
+    to_user = int(callback.data.split(':', 1)[1])
+    pending_message_targets[callback.from_user.id] = to_user
+    await callback.answer('Xabar matnini yuboring.', show_alert=False)
+    await callback.message.answer('💬 Xabar matnini yozing. Bitta xabar yuboriladi.')
+
+
+# ========== LIMIT TUZATISH VA MATCH NOTIFICATION ==========
+
+@dp.message(F.text)
+async def handle_text_messages(message: types.Message):
+    """Oddiy matnli xabarlarni qayta ishlash."""
+    # Agar pending message bo'lsa
+    if message.from_user.id in pending_message_targets:
+        to_user = pending_message_targets.pop(message.from_user.id)
+        message_text = message.text.strip()
+        
+        if not message_text:
+            await message.answer("❌ Xabar matni bo'sh bo'lishi mumkin emas.")
+            return
+        
+        can_msg = await db.check_and_increment_limit(message.from_user.id, 'messages')
+        if not can_msg:
+            await message.answer(
+                "❌ Kunlik xabar yuborish limitingiz tugadi!\n\n"
+                "Guruhga 5 ta odam qo'shsangiz → 1 hafta limitsiz\n"
+                "Guruhga 10 ta odam qo'shsangiz → 1 oy limitsiz"
+            )
+            return
+        
+        # Match ID topish
+        match_id = await db.get_match_id(message.from_user.id, to_user)
+        if not match_id:
+            await message.answer("❌ Match topilmadi. Avval like yuboring.")
+            return
+        
+        # Xabar yuborish
+        to_user_data = await db.get_user(to_user)
+        my_data = await db.get_user(message.from_user.id)
+        
+        if to_user_data and my_data:
+            try:
+                await bot.send_message(
+                    to_user,
+                    f"💬 *{my_data['full_name']}* dan yangi xabar:\n\n{message_text}",
+                    parse_mode="Markdown"
+                )
+                await message.answer("✅ Xabar yuborildi!")
+            except Exception as e:
+                logger.error(f"Message send error: {e}")
+                await message.answer("❌ Xabar yuborishda xatolik yuz berdi.")
+
+
+async def send_daily_notification():
+    """Har kuni ertalab foydalanuvchilarga tavsiya haqida xabar yuborish."""
+    # Bu funksiya cronbot yoki scheduler orqali chaqirilishi kerak
+    # Hozircha placeholder
+    pass
